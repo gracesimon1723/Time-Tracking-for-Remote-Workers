@@ -8,6 +8,11 @@
 (define-constant ERR_WORKER_ALREADY_EXISTS (err u106))
 (define-constant ERR_INVALID_PROJECT (err u107))
 (define-constant ERR_TRANSFER_FAILED (err u108))
+(define-constant ERR_PAYROLL_NOT_DUE (err u109))
+(define-constant ERR_NO_WORKERS_TO_PAY (err u110))
+
+(define-data-var payroll-frequency uint u1008)
+(define-data-var last-payroll-block uint u0)
 
 (define-data-var next-worker-id uint u1)
 (define-data-var next-project-id uint u1)
@@ -78,6 +83,23 @@
 
 (define-read-only (get-contract-balance)
     (var-get contract-balance)
+)
+
+(define-read-only (get-payroll-info)
+    {
+        frequency: (var-get payroll-frequency),
+        last-payroll: (var-get last-payroll-block),
+        next-payroll: (+ (var-get last-payroll-block) (var-get payroll-frequency)),
+        blocks-until-next: (- (+ (var-get last-payroll-block) (var-get payroll-frequency))
+            burn-block-height
+        ),
+    }
+)
+
+(define-read-only (is-payroll-due)
+    (>= burn-block-height
+        (+ (var-get last-payroll-block) (var-get payroll-frequency))
+    )
 )
 
 (define-read-only (calculate-hours
@@ -332,5 +354,70 @@
             )
             (ok true)
         )
+    )
+)
+
+(define-private (pay-worker-earnings (worker-id uint))
+    (let ((worker-data-opt (get-worker worker-id)))
+        (match worker-data-opt
+            worker-data (let ((amount-to-pay (get total-earnings worker-data)))
+                (if (and (> amount-to-pay u0) (>= (var-get contract-balance) amount-to-pay))
+                    (begin
+                        (try! (as-contract (stx-transfer? amount-to-pay tx-sender
+                            (get address worker-data)
+                        )))
+                        (map-set workers { worker-id: worker-id }
+                            (merge worker-data { total-earnings: u0 })
+                        )
+                        (var-set contract-balance
+                            (- (var-get contract-balance) amount-to-pay)
+                        )
+                        (ok amount-to-pay)
+                    )
+                    (ok u0)
+                )
+            )
+            (ok u0)
+        )
+    )
+)
+
+(define-public (run-weekly-payroll)
+    (let (
+            (current-block burn-block-height)
+            (total-workers (var-get next-worker-id))
+        )
+        (asserts! (is-payroll-due) ERR_PAYROLL_NOT_DUE)
+        (asserts! (> total-workers u1) ERR_NO_WORKERS_TO_PAY)
+
+        (let ((result (fold pay-worker-range (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) (ok u0))))
+            (var-set last-payroll-block current-block)
+            result
+        )
+    )
+)
+
+(define-private (pay-worker-range
+        (worker-id uint)
+        (acc (response uint uint))
+    )
+    (let ((total-workers (- (var-get next-worker-id) u1)))
+        (if (and (is-ok acc) (<= worker-id total-workers))
+            (match (pay-worker-earnings worker-id)
+                success (ok (+ (unwrap-panic acc) success))
+                error
+                acc
+            )
+            acc
+        )
+    )
+)
+
+(define-public (set-payroll-frequency (new-frequency uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> new-frequency u0) ERR_INVALID_HOURLY_RATE)
+        (var-set payroll-frequency new-frequency)
+        (ok new-frequency)
     )
 )
