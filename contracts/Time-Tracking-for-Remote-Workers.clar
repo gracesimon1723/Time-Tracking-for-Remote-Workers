@@ -10,6 +10,9 @@
 (define-constant ERR_TRANSFER_FAILED (err u108))
 (define-constant ERR_PAYROLL_NOT_DUE (err u109))
 (define-constant ERR_NO_WORKERS_TO_PAY (err u110))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u111))
+(define-constant ERR_MILESTONE_ALREADY_EXISTS (err u112))
+(define-constant ERR_INVALID_MILESTONE_TARGET (err u113))
 
 (define-data-var payroll-frequency uint u1008)
 (define-data-var last-payroll-block uint u0)
@@ -17,6 +20,7 @@
 (define-data-var next-worker-id uint u1)
 (define-data-var next-project-id uint u1)
 (define-data-var contract-balance uint u0)
+(define-data-var next-milestone-id uint u1)
 
 (define-map workers
     { worker-id: uint }
@@ -61,6 +65,34 @@
 )
 
 (define-data-var next-session-id uint u1)
+
+(define-map worker-milestones
+    {
+        worker-id: uint,
+        milestone-id: uint,
+    }
+    {
+        target-hours: uint,
+        target-sessions: uint,
+        bonus-amount: uint,
+        deadline-block: uint,
+        is-achieved: bool,
+        achieved-at: (optional uint),
+        description: (string-ascii 100),
+    }
+)
+
+(define-map worker-performance
+    { worker-id: uint }
+    {
+        sessions-completed: uint,
+        average-session-length: uint,
+        total-bonuses-earned: uint,
+        milestones-achieved: uint,
+        productivity-score: uint,
+        last-activity-block: uint,
+    }
+)
 
 (define-read-only (get-worker (worker-id uint))
     (map-get? workers { worker-id: worker-id })
@@ -118,6 +150,78 @@
     (* hours hourly-rate)
 )
 
+(define-read-only (get-worker-milestone
+        (worker-id uint)
+        (milestone-id uint)
+    )
+    (map-get? worker-milestones {
+        worker-id: worker-id,
+        milestone-id: milestone-id,
+    })
+)
+
+(define-read-only (get-worker-performance (worker-id uint))
+    (map-get? worker-performance { worker-id: worker-id })
+)
+
+(define-read-only (calculate-productivity-score (worker-id uint))
+    (match (get-worker-performance worker-id)
+        performance-data (let (
+                (sessions (get sessions-completed performance-data))
+                (avg-session (get average-session-length performance-data))
+                (milestones (get milestones-achieved performance-data))
+            )
+            (if (> sessions u0)
+                (+ (* sessions u10) (* avg-session u5) (* milestones u50))
+                u0
+            )
+        )
+        u0
+    )
+)
+
+(define-public (create-worker-milestone
+        (worker-id uint)
+        (target-hours uint)
+        (target-sessions uint)
+        (bonus-amount uint)
+        (deadline-blocks uint)
+        (description (string-ascii 100))
+    )
+    (let (
+            (milestone-id (var-get next-milestone-id))
+            (current-block burn-block-height)
+            (deadline-block (+ current-block deadline-blocks))
+            (worker-data-opt (get-worker worker-id))
+        )
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (is-some worker-data-opt) ERR_WORKER_NOT_FOUND)
+        (asserts! (or (> target-hours u0) (> target-sessions u0))
+            ERR_INVALID_MILESTONE_TARGET
+        )
+        (asserts! (> bonus-amount u0) ERR_INVALID_HOURLY_RATE)
+        (asserts! (is-none (get-worker-milestone worker-id milestone-id))
+            ERR_MILESTONE_ALREADY_EXISTS
+        )
+
+        (map-set worker-milestones {
+            worker-id: worker-id,
+            milestone-id: milestone-id,
+        } {
+            target-hours: target-hours,
+            target-sessions: target-sessions,
+            bonus-amount: bonus-amount,
+            deadline-block: deadline-block,
+            is-achieved: false,
+            achieved-at: none,
+            description: description,
+        })
+
+        (var-set next-milestone-id (+ milestone-id u1))
+        (ok milestone-id)
+    )
+)
+
 (define-public (add-worker
         (worker-address principal)
         (hourly-rate uint)
@@ -141,6 +245,15 @@
         })
 
         (map-set worker-addresses { address: worker-address } { worker-id: worker-id })
+
+        (map-set worker-performance { worker-id: worker-id } {
+            sessions-completed: u0,
+            average-session-length: u0,
+            total-bonuses-earned: u0,
+            milestones-achieved: u0,
+            productivity-score: u0,
+            last-activity-block: burn-block-height,
+        })
 
         (var-set next-worker-id (+ worker-id u1))
         (ok worker-id)
@@ -257,6 +370,13 @@
                     )
                 )
 
+                (unwrap! (update-worker-performance worker-id hours-worked)
+                    (err u999)
+                )
+                (unwrap! (check-milestone-achievement worker-id u1) (err u999))
+                (unwrap! (check-milestone-achievement worker-id u2) (err u999))
+                (unwrap! (check-milestone-achievement worker-id u3) (err u999))
+
                 (var-set next-session-id (+ session-id u1))
                 (ok {
                     session-id: session-id,
@@ -353,6 +473,127 @@
                 (merge project-data { is-active: false })
             )
             (ok true)
+        )
+    )
+)
+
+(define-private (check-milestone-achievement
+        (worker-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (milestone-data-opt (get-worker-milestone worker-id milestone-id))
+            (worker-data-opt (get-worker worker-id))
+            (performance-data-opt (get-worker-performance worker-id))
+            (current-block burn-block-height)
+        )
+        (match milestone-data-opt
+            milestone-data (match worker-data-opt
+                worker-data (match performance-data-opt
+                    performance-data (let (
+                            (is-time-target-met (>= (get total-hours-worked worker-data)
+                                (get target-hours milestone-data)
+                            ))
+                            (is-session-target-met (>= (get sessions-completed performance-data)
+                                (get target-sessions milestone-data)
+                            ))
+                            (is-within-deadline (<= current-block (get deadline-block milestone-data)))
+                            (is-already-achieved (get is-achieved milestone-data))
+                        )
+                        (if (and
+                                (not is-already-achieved)
+                                is-within-deadline
+                                (or
+                                    (and (> (get target-hours milestone-data) u0) is-time-target-met)
+                                    (and (> (get target-sessions milestone-data) u0) is-session-target-met)
+                                    (and
+                                        (> (get target-hours milestone-data) u0)
+                                        (> (get target-sessions milestone-data)
+                                            u0
+                                        )
+                                        is-time-target-met
+                                        is-session-target-met
+                                    )
+                                )
+                            )
+                            (begin
+                                (map-set worker-milestones {
+                                    worker-id: worker-id,
+                                    milestone-id: milestone-id,
+                                }
+                                    (merge milestone-data {
+                                        is-achieved: true,
+                                        achieved-at: (some current-block),
+                                    })
+                                )
+                                (map-set worker-performance { worker-id: worker-id }
+                                    (merge performance-data {
+                                        milestones-achieved: (+
+                                            (get milestones-achieved
+                                                performance-data
+                                            )
+                                            u1
+                                        ),
+                                        total-bonuses-earned: (+
+                                            (get total-bonuses-earned
+                                                performance-data
+                                            )
+                                            (get bonus-amount milestone-data)
+                                        ),
+                                    })
+                                )
+                                (map-set workers { worker-id: worker-id }
+                                    (merge worker-data { total-earnings: (+ (get total-earnings worker-data)
+                                        (get bonus-amount milestone-data)
+                                    ) }
+                                    ))
+                                (ok (get bonus-amount milestone-data))
+                            )
+                            (ok u0)
+                        )
+                    )
+                    (ok u0)
+                )
+                (ok u0)
+            )
+            (ok u0)
+        )
+    )
+)
+
+(define-private (update-worker-performance
+        (worker-id uint)
+        (session-length uint)
+    )
+    (let (
+            (performance-data-opt (get-worker-performance worker-id))
+            (current-block burn-block-height)
+        )
+        (match performance-data-opt
+            performance-data (let (
+                    (new-sessions (+ (get sessions-completed performance-data) u1))
+                    (total-session-time (+
+                        (* (get sessions-completed performance-data)
+                            (get average-session-length performance-data)
+                        )
+                        session-length
+                    ))
+                    (new-average (if (> new-sessions u0)
+                        (/ total-session-time new-sessions)
+                        u0
+                    ))
+                )
+                (map-set worker-performance { worker-id: worker-id }
+                    (merge performance-data {
+                        sessions-completed: new-sessions,
+                        average-session-length: new-average,
+                        productivity-score: (calculate-productivity-score worker-id),
+                        last-activity-block: current-block,
+                    })
+                )
+                (ok true)
+            )
+            (ok false)
         )
     )
 )
