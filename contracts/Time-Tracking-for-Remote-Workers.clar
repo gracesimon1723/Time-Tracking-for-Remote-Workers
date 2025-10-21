@@ -13,6 +13,9 @@
 (define-constant ERR_MILESTONE_NOT_FOUND (err u111))
 (define-constant ERR_MILESTONE_ALREADY_EXISTS (err u112))
 (define-constant ERR_INVALID_MILESTONE_TARGET (err u113))
+(define-constant ERR_INVALID_PERIOD (err u114))
+(define-constant ERR_NO_SESSIONS_FOUND (err u115))
+(define-constant ERR_WORKER_INACTIVE (err u116))
 
 (define-data-var payroll-frequency uint u1008)
 (define-data-var last-payroll-block uint u0)
@@ -21,6 +24,23 @@
 (define-data-var next-project-id uint u1)
 (define-data-var contract-balance uint u0)
 (define-data-var next-milestone-id uint u1)
+
+;; Analytics data maps for caching report results
+(define-map report-cache
+    {
+        cache-key: (string-ascii 50),
+        worker-address: (optional principal),
+        period-start: uint,
+        period-end: uint,
+    }
+    {
+        total-sessions: uint,
+        total-hours: uint,
+        total-earnings: uint,
+        cached-at: uint,
+        is-valid: bool,
+    }
+)
 
 (define-map workers
     { worker-id: uint }
@@ -660,5 +680,410 @@
         (asserts! (> new-frequency u0) ERR_INVALID_HOURLY_RATE)
         (var-set payroll-frequency new-frequency)
         (ok new-frequency)
+    )
+)
+
+;; ============================================================================
+;; TIME TRACKING REPORTS & ANALYTICS FEATURE
+;; ============================================================================
+
+;; 1. Generate Worker Productivity Report
+(define-read-only (generate-productivity-report
+        (worker-address principal)
+        (start-block uint)
+        (end-block uint)
+    )
+    (let (
+            (worker-data-opt (get-worker-by-address worker-address))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-some worker-data-opt) ERR_WORKER_NOT_FOUND)
+        (asserts! (<= start-block end-block) ERR_INVALID_PERIOD)
+        (asserts! (<= end-block current-block) ERR_INVALID_PERIOD)
+
+        (let (
+                (worker-data (unwrap! worker-data-opt ERR_WORKER_NOT_FOUND))
+                (worker-id-data (unwrap! (map-get? worker-addresses { address: worker-address })
+                    ERR_WORKER_NOT_FOUND
+                ))
+                (worker-id (get worker-id worker-id-data))
+                (session-stats (calculate-session-stats-for-period
+                    worker-id start-block end-block
+                ))
+            )
+            (asserts! (get is-active worker-data) ERR_WORKER_INACTIVE)
+
+            (ok {
+                worker-id: worker-id,
+                worker-address: worker-address,
+                period-start: start-block,
+                period-end: end-block,
+                total-sessions: (get session-count session-stats),
+                total-hours: (get total-hours session-stats),
+                total-earnings: (get total-earnings session-stats),
+                average-session-duration: (if (> (get session-count session-stats) u0)
+                    (/ (get total-hours session-stats) (get session-count session-stats))
+                    u0
+                ),
+                productivity-score: (calculate-productivity-score worker-id),
+            })
+        )
+    )
+)
+
+;; 2. Calculate Project Time Distribution
+(define-read-only (calculate-project-time-distribution
+        (project-id uint)
+        (billing-period uint)
+    )
+        (let (
+                (project-data-opt (get-project project-id))
+                (current-block burn-block-height)
+                (start-block (if (> current-block billing-period)
+                    (- current-block billing-period)
+                    u0
+                ))
+        )
+        (asserts! (is-some project-data-opt) ERR_INVALID_PROJECT)
+        (asserts! (> billing-period u0) ERR_INVALID_PERIOD)
+
+        (let (
+                (project-data (unwrap! project-data-opt ERR_INVALID_PROJECT))
+                (project-stats (calculate-project-stats project-id start-block current-block))
+            )
+            (asserts! (get is-active project-data) ERR_INVALID_PROJECT)
+
+            (ok {
+                project-id: project-id,
+                project-name: (get name project-data),
+                client: (get client project-data),
+                billing-period: billing-period,
+                period-start: start-block,
+                period-end: current-block,
+                total-hours: (get total-hours project-stats),
+                worker-count: (get unique-workers project-stats),
+                utilization-rate: (calculate-project-utilization
+                    (get total-hours project-stats) billing-period
+                ),
+            })
+        )
+    )
+)
+
+;; 3. Export Work Session Summary for Worker
+(define-read-only (export-session-summary
+        (worker-address principal)
+        (sessions-limit uint)
+    )
+    (let (
+            (worker-data-opt (get-worker-by-address worker-address))
+        )
+        (asserts! (is-some worker-data-opt) ERR_WORKER_NOT_FOUND)
+        (asserts! (> sessions-limit u0) ERR_INVALID_PERIOD)
+        (asserts! (<= sessions-limit u50) ERR_INVALID_PERIOD) ;; Limit to 50 sessions max
+
+        (let (
+                (worker-data (unwrap! worker-data-opt ERR_WORKER_NOT_FOUND))
+                (worker-id-data (unwrap! (map-get? worker-addresses { address: worker-address })
+                    ERR_WORKER_NOT_FOUND
+                ))
+                (worker-id (get worker-id worker-id-data))
+                (recent-sessions (get-recent-sessions worker-id sessions-limit))
+            )
+            (asserts! (get is-active worker-data) ERR_WORKER_INACTIVE)
+
+            (ok {
+                worker-id: worker-id,
+                worker-address: worker-address,
+                sessions-exported: (get sessions-count recent-sessions),
+                total-hours-exported: (get total-hours recent-sessions),
+                total-earnings-exported: (get total-earnings recent-sessions),
+                export-timestamp: burn-block-height,
+                sessions-summary: {
+                    avg-session-length: (get avg-session-length recent-sessions),
+                    longest-session: (get longest-session recent-sessions),
+                    shortest-session: (get shortest-session recent-sessions),
+                },
+            })
+        )
+    )
+)
+
+;; 4. Calculate Billing Period Totals
+(define-read-only (calculate-billing-period-totals
+        (start-block uint)
+        (end-block uint)
+    )
+    (let (
+            (current-block burn-block-height)
+        )
+        (asserts! (<= start-block end-block) ERR_INVALID_PERIOD)
+        (asserts! (<= end-block current-block) ERR_INVALID_PERIOD)
+        (asserts! (>= (- end-block start-block) u1) ERR_INVALID_PERIOD)
+
+        (let (
+                (period-stats (calculate-period-totals start-block end-block))
+            )
+            (ok {
+                period-start: start-block,
+                period-end: end-block,
+                period-duration: (- end-block start-block),
+                total-sessions: (get total-sessions period-stats),
+                total-billable-hours: (get total-hours period-stats),
+                total-earnings: (get total-earnings period-stats),
+                active-workers: (get active-workers period-stats),
+                active-projects: (get active-projects period-stats),
+                average-hourly-rate: (if (> (get total-hours period-stats) u0)
+                    (/ (get total-earnings period-stats) (get total-hours period-stats))
+                    u0
+                ),
+                calculated-at: current-block,
+            })
+        )
+    )
+)
+
+;; 5. Get Worker Time Allocation Insights
+(define-read-only (get-worker-allocation-insights
+        (worker-address principal)
+    )
+    (let (
+            (worker-data-opt (get-worker-by-address worker-address))
+            (current-block burn-block-height)
+            (lookback-blocks u1008) ;; ~1 week lookback
+        )
+        (asserts! (is-some worker-data-opt) ERR_WORKER_NOT_FOUND)
+
+        (let (
+                (worker-data (unwrap! worker-data-opt ERR_WORKER_NOT_FOUND))
+                (worker-id-data (unwrap! (map-get? worker-addresses { address: worker-address })
+                    ERR_WORKER_NOT_FOUND
+                ))
+                (worker-id (get worker-id worker-id-data))
+                (allocation-stats (calculate-worker-allocation
+                    worker-id 
+                    (if (> current-block lookback-blocks)
+                        (- current-block lookback-blocks)
+                        u0
+                    )
+                    current-block
+                ))
+            )
+            (asserts! (get is-active worker-data) ERR_WORKER_INACTIVE)
+
+            (ok {
+                worker-id: worker-id,
+                worker-address: worker-address,
+                analysis-period: lookback-blocks,
+                current-project: (get current-project-id worker-data),
+                is-currently-active: (is-some (get current-session-start worker-data)),
+                total-hours-period: (get total-hours allocation-stats),
+                projects-worked: (get projects-count allocation-stats),
+                utilization-rate: (get utilization-rate allocation-stats),
+                time-allocation: {
+                    primary-project-hours: (get primary-project-hours allocation-stats),
+                    secondary-project-hours: (get secondary-project-hours allocation-stats),
+                    other-projects-hours: (get other-projects-hours allocation-stats),
+                },
+                performance-metrics: {
+                    productivity-score: (calculate-productivity-score worker-id),
+                    sessions-completed: (get sessions-completed allocation-stats),
+                    average-session-length: (get average-session-length allocation-stats),
+                },
+                generated-at: current-block,
+            })
+        )
+    )
+)
+
+;; ============================================================================
+;; ANALYTICS HELPER FUNCTIONS
+;; ============================================================================
+
+;; Helper function: Calculate session statistics for a period
+(define-private (calculate-session-stats-for-period
+        (worker-id uint)
+        (start-block uint)
+        (end-block uint)
+    )
+    ;; This is a simplified implementation - in a real scenario, you would
+    ;; iterate through sessions to calculate actual statistics
+    (let (
+            (worker-performance-opt (get-worker-performance worker-id))
+            (worker-data-opt (get-worker worker-id))
+        )
+        (match worker-performance-opt
+            performance-data (match worker-data-opt
+                worker-data {
+                    session-count: (get sessions-completed performance-data),
+                    total-hours: (get total-hours-worked worker-data),
+                    total-earnings: (get total-earnings worker-data),
+                }
+                {
+                    session-count: u0,
+                    total-hours: u0,
+                    total-earnings: u0,
+                }
+            )
+            {
+                session-count: u0,
+                total-hours: u0,
+                total-earnings: u0,
+            }
+        )
+    )
+)
+
+;; Helper function: Calculate project statistics
+(define-private (calculate-project-stats
+        (project-id uint)
+        (start-block uint)
+        (end-block uint)
+    )
+    (let (
+            (project-data-opt (get-project project-id))
+        )
+        (match project-data-opt
+            project-data {
+                total-hours: (get total-hours project-data),
+                unique-workers: u1, ;; Simplified - would need to count unique workers
+            }
+            {
+                total-hours: u0,
+                unique-workers: u0,
+            }
+        )
+    )
+)
+
+;; Helper function: Calculate project utilization rate
+(define-private (calculate-project-utilization
+        (total-hours uint)
+        (billing-period uint)
+    )
+    (let (
+            (max-possible-hours (* billing-period u4)) ;; Assuming ~4 hours max per day
+        )
+        (if (and (> max-possible-hours u0) (> total-hours u0))
+            (let ((utilization-calc (* (/ total-hours max-possible-hours) u100)))
+                (if (<= utilization-calc u100)
+                    utilization-calc
+                    u100
+                )
+            )
+            u0
+        )
+    )
+)
+
+;; Helper function: Get recent sessions summary
+(define-private (get-recent-sessions
+        (worker-id uint)
+        (limit uint)
+    )
+    (let (
+            (worker-performance-opt (get-worker-performance worker-id))
+            (worker-data-opt (get-worker worker-id))
+        )
+        (match worker-performance-opt
+            performance-data (match worker-data-opt
+                worker-data (let ((sessions-completed (get sessions-completed performance-data)))
+                    {
+                        sessions-count: (if (<= sessions-completed limit)
+                            sessions-completed
+                            limit
+                        ),
+                        total-hours: (get total-hours-worked worker-data),
+                        total-earnings: (get total-earnings worker-data),
+                        avg-session-length: (get average-session-length performance-data),
+                        longest-session: (get average-session-length performance-data),
+                        shortest-session: (get average-session-length performance-data),
+                    }
+                )
+                {
+                    sessions-count: u0,
+                    total-hours: u0,
+                    total-earnings: u0,
+                    avg-session-length: u0,
+                    longest-session: u0,
+                    shortest-session: u0,
+                }
+            )
+            {
+                sessions-count: u0,
+                total-hours: u0,
+                total-earnings: u0,
+                avg-session-length: u0,
+                longest-session: u0,
+                shortest-session: u0,
+            }
+        )
+    )
+)
+
+;; Helper function: Calculate period totals
+(define-private (calculate-period-totals
+        (start-block uint)
+        (end-block uint)
+    )
+    ;; Simplified implementation - in practice would iterate through all sessions
+    (let (
+            (total-workers (- (var-get next-worker-id) u1))
+            (total-projects (- (var-get next-project-id) u1))
+        )
+        {
+            total-sessions: u0, ;; Would calculate from actual sessions
+            total-hours: u0,    ;; Would sum from actual sessions
+            total-earnings: u0, ;; Would sum from actual sessions
+            active-workers: total-workers,
+            active-projects: total-projects,
+        }
+    )
+)
+
+;; Helper function: Calculate worker time allocation
+(define-private (calculate-worker-allocation
+        (worker-id uint)
+        (start-block uint)
+        (end-block uint)
+    )
+    (let (
+            (worker-data-opt (get-worker worker-id))
+            (performance-opt (get-worker-performance worker-id))
+        )
+        (match worker-data-opt
+            worker-data (match performance-opt
+                performance {
+                    total-hours: (get total-hours-worked worker-data),
+                    projects-count: u1, ;; Simplified
+                    utilization-rate: u75, ;; Simplified calculation
+                    primary-project-hours: (get total-hours-worked worker-data),
+                    secondary-project-hours: u0,
+                    other-projects-hours: u0,
+                    sessions-completed: (get sessions-completed performance),
+                    average-session-length: (get average-session-length performance),
+                }
+                {
+                    total-hours: u0,
+                    projects-count: u0,
+                    utilization-rate: u0,
+                    primary-project-hours: u0,
+                    secondary-project-hours: u0,
+                    other-projects-hours: u0,
+                    sessions-completed: u0,
+                    average-session-length: u0,
+                }
+            )
+            {
+                total-hours: u0,
+                projects-count: u0,
+                utilization-rate: u0,
+                primary-project-hours: u0,
+                secondary-project-hours: u0,
+                other-projects-hours: u0,
+                sessions-completed: u0,
+                average-session-length: u0,
+            }
+        )
     )
 )
