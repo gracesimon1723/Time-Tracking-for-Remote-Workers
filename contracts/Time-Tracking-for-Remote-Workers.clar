@@ -16,9 +16,12 @@
 (define-constant ERR_INVALID_PERIOD (err u114))
 (define-constant ERR_NO_SESSIONS_FOUND (err u115))
 (define-constant ERR_WORKER_INACTIVE (err u116))
+(define-constant ERR_WITHDRAWAL_COOLDOWN (err u117))
+(define-constant ERR_NO_EARNINGS (err u118))
 
 (define-data-var payroll-frequency uint u1008)
 (define-data-var last-payroll-block uint u0)
+(define-data-var withdrawal-cooldown uint u1008)
 
 (define-data-var next-worker-id uint u1)
 (define-data-var next-project-id uint u1)
@@ -112,6 +115,11 @@
         productivity-score: uint,
         last-activity-block: uint,
     }
+)
+
+(define-map worker-last-withdrawal
+    { worker-id: uint }
+    { block: uint }
 )
 
 (define-read-only (get-worker (worker-id uint))
@@ -707,8 +715,8 @@
                     ERR_WORKER_NOT_FOUND
                 ))
                 (worker-id (get worker-id worker-id-data))
-                (session-stats (calculate-session-stats-for-period
-                    worker-id start-block end-block
+                (session-stats (calculate-session-stats-for-period worker-id start-block
+                    end-block
                 ))
             )
             (asserts! (get is-active worker-data) ERR_WORKER_INACTIVE)
@@ -722,7 +730,9 @@
                 total-hours: (get total-hours session-stats),
                 total-earnings: (get total-earnings session-stats),
                 average-session-duration: (if (> (get session-count session-stats) u0)
-                    (/ (get total-hours session-stats) (get session-count session-stats))
+                    (/ (get total-hours session-stats)
+                        (get session-count session-stats)
+                    )
                     u0
                 ),
                 productivity-score: (calculate-productivity-score worker-id),
@@ -736,13 +746,13 @@
         (project-id uint)
         (billing-period uint)
     )
-        (let (
-                (project-data-opt (get-project project-id))
-                (current-block burn-block-height)
-                (start-block (if (> current-block billing-period)
-                    (- current-block billing-period)
-                    u0
-                ))
+    (let (
+            (project-data-opt (get-project project-id))
+            (current-block burn-block-height)
+            (start-block (if (> current-block billing-period)
+                (- current-block billing-period)
+                u0
+            ))
         )
         (asserts! (is-some project-data-opt) ERR_INVALID_PROJECT)
         (asserts! (> billing-period u0) ERR_INVALID_PERIOD)
@@ -762,8 +772,8 @@
                 period-end: current-block,
                 total-hours: (get total-hours project-stats),
                 worker-count: (get unique-workers project-stats),
-                utilization-rate: (calculate-project-utilization
-                    (get total-hours project-stats) billing-period
+                utilization-rate: (calculate-project-utilization (get total-hours project-stats)
+                    billing-period
                 ),
             })
         )
@@ -775,12 +785,11 @@
         (worker-address principal)
         (sessions-limit uint)
     )
-    (let (
-            (worker-data-opt (get-worker-by-address worker-address))
-        )
+    (let ((worker-data-opt (get-worker-by-address worker-address)))
         (asserts! (is-some worker-data-opt) ERR_WORKER_NOT_FOUND)
         (asserts! (> sessions-limit u0) ERR_INVALID_PERIOD)
-        (asserts! (<= sessions-limit u50) ERR_INVALID_PERIOD) ;; Limit to 50 sessions max
+        (asserts! (<= sessions-limit u50) ERR_INVALID_PERIOD)
+        ;; Limit to 50 sessions max
 
         (let (
                 (worker-data (unwrap! worker-data-opt ERR_WORKER_NOT_FOUND))
@@ -814,16 +823,12 @@
         (start-block uint)
         (end-block uint)
     )
-    (let (
-            (current-block burn-block-height)
-        )
+    (let ((current-block burn-block-height))
         (asserts! (<= start-block end-block) ERR_INVALID_PERIOD)
         (asserts! (<= end-block current-block) ERR_INVALID_PERIOD)
         (asserts! (>= (- end-block start-block) u1) ERR_INVALID_PERIOD)
 
-        (let (
-                (period-stats (calculate-period-totals start-block end-block))
-            )
+        (let ((period-stats (calculate-period-totals start-block end-block)))
             (ok {
                 period-start: start-block,
                 period-end: end-block,
@@ -834,7 +839,9 @@
                 active-workers: (get active-workers period-stats),
                 active-projects: (get active-projects period-stats),
                 average-hourly-rate: (if (> (get total-hours period-stats) u0)
-                    (/ (get total-earnings period-stats) (get total-hours period-stats))
+                    (/ (get total-earnings period-stats)
+                        (get total-hours period-stats)
+                    )
                     u0
                 ),
                 calculated-at: current-block,
@@ -844,9 +851,7 @@
 )
 
 ;; 5. Get Worker Time Allocation Insights
-(define-read-only (get-worker-allocation-insights
-        (worker-address principal)
-    )
+(define-read-only (get-worker-allocation-insights (worker-address principal))
     (let (
             (worker-data-opt (get-worker-by-address worker-address))
             (current-block burn-block-height)
@@ -860,8 +865,7 @@
                     ERR_WORKER_NOT_FOUND
                 ))
                 (worker-id (get worker-id worker-id-data))
-                (allocation-stats (calculate-worker-allocation
-                    worker-id 
+                (allocation-stats (calculate-worker-allocation worker-id
                     (if (> current-block lookback-blocks)
                         (- current-block lookback-blocks)
                         u0
@@ -914,7 +918,8 @@
         )
         (match worker-performance-opt
             performance-data (match worker-data-opt
-                worker-data {
+                worker-data
+                {
                     session-count: (get sessions-completed performance-data),
                     total-hours: (get total-hours-worked worker-data),
                     total-earnings: (get total-earnings worker-data),
@@ -940,11 +945,10 @@
         (start-block uint)
         (end-block uint)
     )
-    (let (
-            (project-data-opt (get-project project-id))
-        )
+    (let ((project-data-opt (get-project project-id)))
         (match project-data-opt
-            project-data {
+            project-data
+            {
                 total-hours: (get total-hours project-data),
                 unique-workers: u1, ;; Simplified - would need to count unique workers
             }
@@ -1033,7 +1037,7 @@
         )
         {
             total-sessions: u0, ;; Would calculate from actual sessions
-            total-hours: u0,    ;; Would sum from actual sessions
+            total-hours: u0, ;; Would sum from actual sessions
             total-earnings: u0, ;; Would sum from actual sessions
             active-workers: total-workers,
             active-projects: total-projects,
@@ -1053,10 +1057,11 @@
         )
         (match worker-data-opt
             worker-data (match performance-opt
-                performance {
+                performance
+                {
                     total-hours: (get total-hours-worked worker-data),
-                    projects-count: u1, ;; Simplified
-                    utilization-rate: u75, ;; Simplified calculation
+                    projects-count: u1,
+                    utilization-rate: u75,
                     primary-project-hours: (get total-hours-worked worker-data),
                     secondary-project-hours: u0,
                     other-projects-hours: u0,
@@ -1084,6 +1089,69 @@
                 sessions-completed: u0,
                 average-session-length: u0,
             }
+        )
+    )
+)
+
+(define-read-only (get-withdrawal-config)
+    { cooldown: (var-get withdrawal-cooldown) }
+)
+
+(define-read-only (get-worker-withdrawal-info (worker-id uint))
+    (let ((entry (default-to { block: u0 }
+            (map-get? worker-last-withdrawal { worker-id: worker-id })
+        )))
+        {
+            worker-id: worker-id,
+            last-withdrawal-block: (get block entry),
+            cooldown: (var-get withdrawal-cooldown),
+            can-withdraw: (>= burn-block-height
+                (+ (get block entry) (var-get withdrawal-cooldown))
+            ),
+        }
+    )
+)
+
+(define-public (set-withdrawal-cooldown (new-cooldown uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> new-cooldown u0) ERR_INVALID_PERIOD)
+        (var-set withdrawal-cooldown new-cooldown)
+        (ok new-cooldown)
+    )
+)
+
+(define-public (withdraw-earnings)
+    (let (
+            (worker-id-data (unwrap! (map-get? worker-addresses { address: tx-sender })
+                ERR_WORKER_NOT_FOUND
+            ))
+            (worker-id (get worker-id worker-id-data))
+            (worker-data (unwrap! (get-worker worker-id) ERR_WORKER_NOT_FOUND))
+            (cooldown (var-get withdrawal-cooldown))
+            (current-block burn-block-height)
+            (entry (default-to { block: u0 }
+                (map-get? worker-last-withdrawal { worker-id: worker-id })
+            ))
+            (last-block (get block entry))
+            (amount (get total-earnings worker-data))
+        )
+        (begin
+            (asserts! (get is-active worker-data) ERR_WORKER_INACTIVE)
+            (asserts! (> amount u0) ERR_NO_EARNINGS)
+            (asserts! (>= current-block (+ last-block cooldown))
+                ERR_WITHDRAWAL_COOLDOWN
+            )
+            (asserts! (>= (var-get contract-balance) amount)
+                ERR_INSUFFICIENT_BALANCE
+            )
+            (try! (as-contract (stx-transfer? amount tx-sender (get address worker-data))))
+            (map-set workers { worker-id: worker-id }
+                (merge worker-data { total-earnings: u0 })
+            )
+            (map-set worker-last-withdrawal { worker-id: worker-id } { block: current-block })
+            (var-set contract-balance (- (var-get contract-balance) amount))
+            (ok amount)
         )
     )
 )
